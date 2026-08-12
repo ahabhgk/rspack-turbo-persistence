@@ -1,0 +1,4 @@
+[submodule "upstream/next.js"]
+	path = upstream/next.js
+	url = https://github.com/vercel/next.js.git
+
