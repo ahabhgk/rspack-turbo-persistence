@@ -1,7 +1,9 @@
 /*
+!/.github/
 !/.gitignore
 !/.gitmodules
 !/README.md
+!/VERSION
+!/patches/
 !/scripts/
 !/upstream/
-!/.github/
