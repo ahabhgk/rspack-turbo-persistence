@@ -18,6 +18,22 @@ const UPSTREAM_MANIFEST = path.join(
 const MANIFEST = path.join(ROOT, "Cargo.toml");
 const VERSION_FILE = path.join(ROOT, "VERSION");
 
+const EXTRA_FEATURES = {
+  zstd: ["dep:zstd"],
+};
+
+const DEPENDENCY_OVERRIDES = new Map([
+  ["bincode", { uses_default_features: false, features: ["std"] }],
+  ["dashmap", { req: ">=6.1, <8" }],
+  ["shrink-to-fit", null],
+  ["zstd", { optional: true }],
+]);
+
+const OMITTED_BENCHMARK_DEV_DEPENDENCIES = new Set([
+  "criterion",
+  "turbo-tasks-malloc",
+]);
+
 function run(command, args, cwd = ROOT) {
   const result = spawnSync(command, args, {
     cwd,
@@ -160,7 +176,7 @@ function collectPackageDependencies(
   pkg,
   packagesByName,
   groups,
-  { includeDev, inheritedTarget = null, visited = new Set() },
+  { includeDev, inheritedTarget = null, visited = new Set(), matchedOverrides },
 ) {
   if (visited.has(pkg.name)) {
     return;
@@ -175,14 +191,7 @@ function collectPackageDependencies(
       continue;
     }
 
-    // The upstream benchmark is intentionally not part of this package.
-    if (kind === "dev" && key === "criterion") {
-      continue;
-    }
-
-    // crates.io cannot resolve unpublished Next.js workspace path dependencies.
-    // turbo-tasks-malloc is only used by the omitted benchmark harness.
-    if (kind === "dev" && dependency.source === null) {
+    if (kind === "dev" && OMITTED_BENCHMARK_DEV_DEPENDENCIES.has(key)) {
       continue;
     }
 
@@ -216,6 +225,7 @@ function collectPackageDependencies(
         includeDev: false,
         inheritedTarget: target,
         visited,
+        matchedOverrides,
       });
       continue;
     }
@@ -231,13 +241,33 @@ function collectPackageDependencies(
       );
     }
 
+    if (kind === "normal" && DEPENDENCY_OVERRIDES.has(key)) {
+      matchedOverrides.add(key);
+      const override = DEPENDENCY_OVERRIDES.get(key);
+      if (override === null) {
+        continue;
+      }
+      addDependency(groups, target, kind, { ...dependency, ...override });
+      continue;
+    }
+
     addDependency(groups, target, kind, dependency);
   }
 }
 
 function dependencyGroups(pkg, packagesByName) {
   const groups = new Map();
-  collectPackageDependencies(pkg, packagesByName, groups, { includeDev: true });
+  const matchedOverrides = new Set();
+  collectPackageDependencies(pkg, packagesByName, groups, {
+    includeDev: true,
+    matchedOverrides,
+  });
+
+  for (const key of DEPENDENCY_OVERRIDES.keys()) {
+    if (!matchedOverrides.has(key)) {
+      throw new Error(`unused dependency override: ${key}`);
+    }
+  }
 
   return [...groups.values()].map((group) => ({
     target: group.target,
@@ -336,11 +366,20 @@ function generateManifest(revision, version) {
     'name = "turbo_persistence"',
   ];
 
-  const featureNames = Object.keys(pkg.features).sort(compareStrings);
+  const features = { ...pkg.features };
+  for (const [name, value] of Object.entries(EXTRA_FEATURES)) {
+    if (Object.prototype.hasOwnProperty.call(features, name)) {
+      throw new Error(
+        `upstream now defines feature ${name}; update EXTRA_FEATURES`,
+      );
+    }
+    features[name] = value;
+  }
+  const featureNames = Object.keys(features).sort(compareStrings);
   if (featureNames.length > 0) {
     lines.push("", "[features]");
     for (const name of featureNames) {
-      lines.push(`${name} = [${pkg.features[name].map(quote).join(", ")}]`);
+      lines.push(`${name} = [${features[name].map(quote).join(", ")}]`);
     }
   }
 
