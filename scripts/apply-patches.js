@@ -16,7 +16,7 @@ const UPSTREAM_SOURCE = path.join(
   "src",
 );
 const GENERATED_SOURCE = path.join(ROOT, "src");
-const SOURCE_PATCHES = [];
+const SOURCE_PATCHES = [path.join(ROOT, "patches", "optional-zstd.patch")];
 
 function walkRustFiles(directory, excludedDirs = new Set()) {
   const files = [];
@@ -35,10 +35,9 @@ function walkRustFiles(directory, excludedDirs = new Set()) {
   return files;
 }
 
-const BINCODE_IMPL_BORROW_DECODE_SHIM = [
+const INLINED_CRATE_SHIMS = [
   "// Next.js patches bincode 2.0.1 with a generic-param-aware `impl_borrow_decode!` macro.",
   "// Provide an equivalent internal shim so the inlined crates compile against crates.io bincode 2.0.1.",
-  "#[allow(unused_macros)]",
   "macro_rules! bincode_impl_borrow_decode {",
   "    ($ty:ty $(, $($params:tt)*)?) => {",
   "        impl<'de, __Context $(, $($params)*)?> ::bincode::BorrowDecode<'de, __Context> for $ty {",
@@ -49,6 +48,13 @@ const BINCODE_IMPL_BORROW_DECODE_SHIM = [
   "            }",
   "        }",
   "    };",
+  "}",
+  "",
+  "#[allow(dead_code)]",
+  "mod shrink_to_fit {",
+  "    pub(crate) trait ShrinkToFit {",
+  "        fn shrink_to_fit(&mut self);",
+  "    }",
   "}",
 ].join("\n");
 
@@ -85,7 +91,8 @@ function inlineWorkspaceCrates(sourceRoot) {
       const content = fs.readFileSync(file, "utf8");
       const rewritten = content
         .replace(/\bcrate::/g, `crate::${crate.moduleName}::`)
-        .replace(/\bimpl_borrow_decode!\s*\(/g, "bincode_impl_borrow_decode!(");
+        .replace(/\bimpl_borrow_decode!\s*\(/g, "bincode_impl_borrow_decode!(")
+        .replace(/(?<![\w:])shrink_to_fit::/g, "crate::shrink_to_fit::");
       if (rewritten !== content) {
         fs.writeFileSync(file, rewritten);
       }
@@ -105,7 +112,7 @@ function inlineWorkspaceCrates(sourceRoot) {
   }
   const injectedLibRs =
     libRs.slice(0, firstModMatch.index) +
-    `${BINCODE_IMPL_BORROW_DECODE_SHIM}\n\n` +
+    `${INLINED_CRATE_SHIMS}\n\n` +
     `${moduleDeclarations.join("\n")}\n\n` +
     libRs.slice(firstModMatch.index);
   fs.writeFileSync(libRsPath, injectedLibRs);

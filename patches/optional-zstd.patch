@@ -1,0 +1,168 @@
+diff --git a/src/bin/sst_inspect.rs b/src/bin/sst_inspect.rs
+--- a/src/bin/sst_inspect.rs
++++ b/src/bin/sst_inspect.rs
+@@ -355,6 +355,7 @@ fn decompress_sst_block<'l>(
+             Compression::Lz4 => {
+                 decompress_into(compressed_data, &mut buffer).context("LZ4 decompression failed")?
+             }
++            #[cfg(feature = "zstd")]
+             Compression::Zstd3 => zstd::bulk::decompress_to_buffer(compressed_data, &mut buffer)
+                 .context("zstd decompression failed")?,
+         };
+diff --git a/src/compression.rs b/src/compression.rs
+--- a/src/compression.rs
++++ b/src/compression.rs
+@@ -18,6 +18,7 @@ pub enum Compression {
+     #[default]
+     Lz4 = 0,
+     /// Zstandard compression at level 3.
++    #[cfg(feature = "zstd")]
+     Zstd3 = 1,
+ }
+ 
+@@ -26,7 +27,10 @@ thread_local! {
+     /// Reuse lz4_flex's large hash table across independent blocks. Starting large improves
+     /// compression speed and produces faster-to-decode streams for typical persistence blocks.
+     static LZ4_COMPRESS_TABLE: RefCell<CompressTable> = RefCell::new(CompressTable::large());
++}
+ 
++#[cfg(all(not(miri), feature = "zstd"))]
++thread_local! {
+     /// Zstd decompression contexts are reusable and relatively expensive to create. Keep one per
+     /// worker thread to avoid allocation on every block read without a global lock.
+     static ZSTD_DECOMPRESSOR: RefCell<zstd::bulk::Decompressor<'static>> = RefCell::new(
+@@ -50,6 +54,7 @@ fn decompress_block(
+     {
+         let bytes_written = match compression {
+             Compression::Lz4 => decompress_into(block, dest).map_err(anyhow::Error::from),
++            #[cfg(feature = "zstd")]
+             Compression::Zstd3 => ZSTD_DECOMPRESSOR.with_borrow_mut(|decompressor| {
+                 decompressor
+                     .decompress_to_buffer(block, dest)
+@@ -135,13 +140,13 @@ pub fn checksum_block(uncompressed_length: u32, data: &[u8]) -> u32 {
+ /// Reusable compressor for a stream of blocks using the same family configuration.
+ pub(crate) struct Compressor {
+     compression: Compression,
+-    #[cfg(not(miri))]
++    #[cfg(all(not(miri), feature = "zstd"))]
+     zstd: Option<zstd::bulk::Compressor<'static>>,
+ }
+ 
+ impl Compressor {
+     pub(crate) fn new(compression: Compression) -> Result<Self> {
+-        #[cfg(not(miri))]
++        #[cfg(all(not(miri), feature = "zstd"))]
+         let zstd = match compression {
+             Compression::Zstd3 => {
+                 Some(zstd::bulk::Compressor::new(3).context("Failed to create zstd compressor")?)
+@@ -150,7 +155,7 @@ impl Compressor {
+         };
+         Ok(Self {
+             compression,
+-            #[cfg(not(miri))]
++            #[cfg(all(not(miri), feature = "zstd"))]
+             zstd,
+         })
+     }
+@@ -181,6 +186,7 @@ impl Compressor {
+                 // SAFETY: `compress_into_with_table` initialized this many bytes in `buffer` above.
+                 unsafe { buffer.set_len(compressed_len) };
+             }
++            #[cfg(feature = "zstd")]
+             Compression::Zstd3 => {
+                 buffer.reserve(zstd::zstd_safe::compress_bound(block.len()));
+                 self.zstd
+@@ -209,7 +215,11 @@ mod tests {
+     #[test]
+     fn compression_round_trips() {
+         let input = b"turbo persistence compression ".repeat(1024);
+-        for compression in [Compression::Lz4, Compression::Zstd3] {
++        for compression in [
++            Compression::Lz4,
++            #[cfg(feature = "zstd")]
++            Compression::Zstd3,
++        ] {
+             let mut compressor = Compressor::new(compression).unwrap();
+             let mut compressed = Vec::new();
+             compressor
+diff --git a/src/meta_file.rs b/src/meta_file.rs
+--- a/src/meta_file.rs
++++ b/src/meta_file.rs
+@@ -398,6 +398,7 @@ impl MetaFile {
+         let family = reader.read_u32::<BE>()?;
+         let compression = match reader.read_u8()? {
+             value if value == Compression::Lz4 as u8 => Compression::Lz4,
++            #[cfg(feature = "zstd")]
+             value if value == Compression::Zstd3 as u8 => Compression::Zstd3,
+             value => bail!("Invalid compression algorithm {value}"),
+         };
+diff --git a/src/tests.rs b/src/tests.rs
+--- a/src/tests.rs
++++ b/src/tests.rs
+@@ -1113,7 +1113,14 @@ fn batch_get_different_sizes(#[case] mmap: bool) -> Result<()> {
+     let path = tempdir.path();
+ 
+     let mut config = config_with_mmap(mmap);
+-    config.family_configs[0].compression = Compression::Zstd3;
++    #[cfg(feature = "zstd")]
++    {
++        config.family_configs[0].compression = Compression::Zstd3;
++    }
++    #[cfg(not(feature = "zstd"))]
++    {
++        config.family_configs[0].compression = Compression::Lz4;
++    }
+     let db = open_db_with_config::<16>(path, config)?;
+ 
+     // Write values of different sizes
+@@ -1169,7 +1176,14 @@ fn batch_get_across_families(#[case] mmap: bool) -> Result<()> {
+ 
+     let mut config = config_with_mmap(mmap);
+     // Set zstd on an arbitrary family; lz4 is used by default.
+-    config.family_configs[2].compression = Compression::Zstd3;
++    #[cfg(feature = "zstd")]
++    {
++        config.family_configs[2].compression = Compression::Zstd3;
++    }
++    #[cfg(not(feature = "zstd"))]
++    {
++        config.family_configs[2].compression = Compression::Lz4;
++    }
+     let db = open_db_with_config::<16>(path, config.clone())?;
+ 
+     // Write compressible values to multiple families so every configured codec is exercised.
+@@ -1228,6 +1242,7 @@ fn batch_get_across_families(#[case] mmap: bool) -> Result<()> {
+     drop(db);
+ 
+     // Reopening with the wrong codec must fail while validating the meta files.
++    #[cfg(feature = "zstd")]
+     assert!(
+         TurboPersistence::<RayonParallelScheduler, 16>::open_with_config_and_parallel_scheduler(
+             path.to_path_buf(),
+@@ -1247,7 +1262,14 @@ fn batch_get_after_compaction(#[case] mmap: bool) -> Result<()> {
+     let path = tempdir.path();
+ 
+     let mut config = config_with_mmap(mmap);
+-    config.family_configs[0].compression = Compression::Zstd3;
++    #[cfg(feature = "zstd")]
++    {
++        config.family_configs[0].compression = Compression::Zstd3;
++    }
++    #[cfg(not(feature = "zstd"))]
++    {
++        config.family_configs[0].compression = Compression::Lz4;
++    }
+     let db = open_db_with_config::<16>(path, config)?;
+ 
+     // Write data across multiple batches to create multiple SST files
+@@ -3819,7 +3841,10 @@ fn chunked_le_u32_full_cycle(#[case] mmap: bool) -> Result<()> {
+     config.family_configs[0] = FamilyConfig {
+         name: "task_meta",
+         kind: FamilyKind::SingleValue,
++        #[cfg(feature = "zstd")]
+         compression: Compression::Zstd3,
++        #[cfg(not(feature = "zstd"))]
++        compression: Compression::Lz4,
+         key_hash: KeyHash::ChunkedLeU32,
+         initial_shard_bits: crate::shard::ShardBits::new(2),
+     };
