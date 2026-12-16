@@ -4,6 +4,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 
+const { INLINED_CRATES_BY_NAME } = require("./inlined-crates");
+
 const ROOT = path.resolve(__dirname, "..");
 const UPSTREAM_ROOT = path.join(ROOT, "upstream", "next.js");
 const UPSTREAM_MANIFEST = path.join(
@@ -110,12 +112,68 @@ function compareStrings(left, right) {
   return 0;
 }
 
-function dependencyGroups(pkg) {
-  const groups = new Map();
+function mergeDependency(existing, incoming) {
+  if (
+    existing.name !== incoming.name ||
+    existing.req !== incoming.req ||
+    existing.registry !== incoming.registry
+  ) {
+    throw new Error(
+      `conflicting dependency specs for ${dependencyKey(existing)}: ` +
+        `${existing.name}@${existing.req} vs ${incoming.name}@${incoming.req}`,
+    );
+  }
+
+  const features = [...new Set([...existing.features, ...incoming.features])];
+  return {
+    ...existing,
+    features,
+    uses_default_features:
+      existing.uses_default_features || incoming.uses_default_features,
+    optional: existing.optional && incoming.optional,
+  };
+}
+
+function addDependency(groups, target, kind, dependency) {
+  const key = dependencyKey(dependency);
+  const groupKey = JSON.stringify([target, kind]);
+  if (!groups.has(groupKey)) {
+    groups.set(groupKey, { target, kind, dependencies: new Map() });
+  }
+
+  const normalized = {
+    ...dependency,
+    features: [...new Set(dependency.features)],
+  };
+  const group = groups.get(groupKey);
+  if (group.dependencies.has(key)) {
+    group.dependencies.set(
+      key,
+      mergeDependency(group.dependencies.get(key), normalized),
+    );
+  } else {
+    group.dependencies.set(key, normalized);
+  }
+}
+
+function collectPackageDependencies(
+  pkg,
+  packagesByName,
+  groups,
+  { includeDev, inheritedTarget = null, visited = new Set() },
+) {
+  if (visited.has(pkg.name)) {
+    return;
+  }
+  visited.add(pkg.name);
 
   for (const dependency of pkg.dependencies) {
     const kind = dependency.kind || "normal";
     const key = dependencyKey(dependency);
+
+    if (kind === "dev" && !includeDev) {
+      continue;
+    }
 
     // The upstream benchmark is intentionally not part of this package.
     if (kind === "dev" && key === "criterion") {
@@ -125,6 +183,40 @@ function dependencyGroups(pkg) {
     // crates.io cannot resolve unpublished Next.js workspace path dependencies.
     // turbo-tasks-malloc is only used by the omitted benchmark harness.
     if (kind === "dev" && dependency.source === null) {
+      continue;
+    }
+
+    if (dependency.target && inheritedTarget && dependency.target !== inheritedTarget) {
+      throw new Error(
+        `cannot combine target-specific dependency ${key} (${dependency.target}) ` +
+          `under ${inheritedTarget}`,
+      );
+    }
+    const target = dependency.target || inheritedTarget;
+
+    if (
+      kind === "normal" &&
+      dependency.source === null &&
+      INLINED_CRATES_BY_NAME.has(dependency.name)
+    ) {
+      const inlinedCrate = INLINED_CRATES_BY_NAME.get(dependency.name);
+      const inlinedPkg = packagesByName.get(dependency.name);
+      if (!inlinedPkg) {
+        throw new Error(
+          `inlined workspace crate ${dependency.name} is missing from Cargo metadata`,
+        );
+      }
+      const expectedPath = path.join(UPSTREAM_ROOT, inlinedCrate.upstreamDir);
+      if (dependency.path && path.resolve(dependency.path) !== path.resolve(expectedPath)) {
+        throw new Error(
+          `unexpected path for inlined crate ${dependency.name}: ${dependency.path}`,
+        );
+      }
+      collectPackageDependencies(inlinedPkg, packagesByName, groups, {
+        includeDev: false,
+        inheritedTarget: target,
+        visited,
+      });
       continue;
     }
 
@@ -139,20 +231,21 @@ function dependencyGroups(pkg) {
       );
     }
 
-    const target = dependency.target;
-    const groupKey = JSON.stringify([target, kind]);
-    if (!groups.has(groupKey)) {
-      groups.set(groupKey, { target, kind, dependencies: [] });
-    }
-    groups.get(groupKey).dependencies.push(dependency);
+    addDependency(groups, target, kind, dependency);
   }
+}
 
-  for (const group of groups.values()) {
-    group.dependencies.sort((left, right) =>
+function dependencyGroups(pkg, packagesByName) {
+  const groups = new Map();
+  collectPackageDependencies(pkg, packagesByName, groups, { includeDev: true });
+
+  return [...groups.values()].map((group) => ({
+    target: group.target,
+    kind: group.kind,
+    dependencies: [...group.dependencies.values()].sort((left, right) =>
       compareStrings(dependencyKey(left), dependencyKey(right)),
-    );
-  }
-  return [...groups.values()];
+    ),
+  }));
 }
 
 function renderDependencyGroup(target, kind, dependencies) {
@@ -209,9 +302,10 @@ function generateManifest(revision, version) {
       UPSTREAM_MANIFEST,
     ]),
   );
-  const pkg = metadata.packages.find(
-    (candidate) => candidate.name === "turbo-persistence",
+  const packagesByName = new Map(
+    metadata.packages.map((candidate) => [candidate.name, candidate]),
   );
+  const pkg = packagesByName.get("turbo-persistence");
   if (!pkg) {
     throw new Error(
       "turbo-persistence package is missing from Cargo metadata",
@@ -251,7 +345,7 @@ function generateManifest(revision, version) {
   }
 
   const kindOrder = { normal: 0, build: 1, dev: 2 };
-  const groups = dependencyGroups(pkg).sort((left, right) => {
+  const groups = dependencyGroups(pkg, packagesByName).sort((left, right) => {
     const targetOrder = compareStrings(left.target || "", right.target || "");
     return targetOrder || kindOrder[left.kind] - kindOrder[right.kind];
   });
@@ -279,6 +373,12 @@ function generateManifest(revision, version) {
       `name = ${quote(binary.name)}`,
       `path = ${quote(manifestPath)}`,
     );
+    const requiredFeatures = binary["required-features"] || [];
+    if (requiredFeatures.length > 0) {
+      lines.push(
+        `required-features = [${requiredFeatures.map(quote).join(", ")}]`,
+      );
+    }
   }
 
   return `${lines.join("\n")}\n`;
