@@ -11,8 +11,9 @@ are provided outside Rspack.
 The Rust source is taken from the
 [Next.js repository](https://github.com/vercel/next.js). The exact upstream
 revision is pinned by this repository's `upstream/next.js` submodule.
-Repository-owned patches from `patches/` are applied to a generated source
-copy, leaving the submodule unchanged.
+Internal workspace dependencies (`auto-hash-map`, `turbo-bitset`) are inlined
+into the generated source copy and any repository-owned patches from `patches/`
+are applied automatically, leaving the submodule unchanged.
 
 Rspack will migrate to the official upstream crate and deprecate this package
 when an official release becomes available.
